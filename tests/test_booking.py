@@ -118,10 +118,31 @@ class Starting(unittest.IsolatedAsyncioTestCase):
                 raise Boom()
 
         self.msg.edit.side_effect = edit
-        with self.assertLogs("discord_bookable", "WARNING"), self.assertRaises(Boom):
+        with self.assertLogs("discord_bookable", "ERROR"):
             await self.book()
         self.api.StopMatchaBooking.assert_awaited_once_with(BOOKING)
         self.assertEqual((main.booker, main.BookingAmount), ({}, 0))
+
+    async def test_reply_is_edited_before_a_slow_stop(self):
+        events = []
+
+        async def slow_stop(_bookingid):
+            events.append(("stop", self.now - self.interaction.created_at))
+            self.now += timedelta(minutes=5)  # the API can take minutes
+            return 0
+
+        def record_edit(*_, **kwargs):
+            if "timed out" in kwargs["embed"].description:
+                events.append(("edit", self.now - self.interaction.created_at))
+
+        self.msg.edit.side_effect = record_edit
+        self.api.StopMatchaBooking.side_effect = slow_stop
+        with self.assertLogs("discord_bookable", "WARNING"):
+            await self.book()
+        self.assertEqual([name for name, _ in events], ["edit", "stop"])
+        edited_after = events[0][1]
+        self.assertLess(edited_after, timedelta(minutes=14, seconds=15))
+        self.assertEqual(main.BookingAmount, 0)
 
     async def test_ended_booking_without_address_counts_once(self):
         self.api.manualDetailsCheck = AsyncMock(return_value={"status": "ended"})

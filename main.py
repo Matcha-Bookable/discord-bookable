@@ -320,11 +320,10 @@ async def book(interaction: discord.Interaction, region: str):
             else:
                 logger.warning("BookingID: %s's webhook and manual check were not successful...", bookingid)
 
-                # Count the booking as gone first, then stop the server, then tell the player,
-                # so a failed edit cannot leave the server running or the count wrong
+                # Count the booking as gone first, then tell the player (stopping the server can take
+                # minutes, and Discord only accepts the edit for 15 minutes), then stop the server
                 del booker[bookingid]
                 BookingAmount -= 1
-                await api.StopMatchaBooking(bookingid)
 
                 embed = Embed(
                     timestamp   = datetime.now(),
@@ -333,7 +332,13 @@ async def book(interaction: discord.Interaction, region: str):
                     description = "The request has timed out.\nPlease try booking again later."
                 )
                 embed.set_footer(text=f"Apologies ({region.upper()})")
-                await msg.edit(content=f"<@{interaction.user.id}>", embed=embed)
+                try:
+                    await msg.edit(content=f"<@{interaction.user.id}>", embed=embed)
+                except Exception:
+                    logger.exception("BookingID: %s could not edit the reply after the timeout", bookingid)
+
+                # Stop the server in every case, even when the edit failed
+                await api.StopMatchaBooking(bookingid)
                 break
 
         elif timeout: # future proof heh
