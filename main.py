@@ -3,7 +3,7 @@ from discord.ext import commands
 from discord import app_commands, WebhookMessage
 from discord import Embed
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 import os
 import asyncio
@@ -24,6 +24,11 @@ PROVIDER_NAME = os.getenv("PROVIDER_NAME")
 GUILD = discord.Object(int(os.getenv("GUILD")))
 CHANNEL = int(os.getenv("CHANNEL_ID"))
 MAX_BOOKABLE = int(os.getenv("MAX_BOOKABLE"))
+
+# A server that has to update TF2 first can need more than ten minutes. Discord
+# accepts edits to the reply for 15 minutes, counted from the command, and the
+# last check below can take 40 seconds.
+BOOKING_LIMIT = timedelta(minutes=13, seconds=30)
 
 # Global variables
 g_regions = {}
@@ -288,9 +293,18 @@ async def book(interaction: discord.Interaction, region: str):
 
     # timeout for webhook
     timeout = False
-    start_time = datetime.now()
     while True:
-        if booker[bookingid].getStatus() == "started": # webhook went through
+        if bookingid not in booker: # the server gave up, see ServerIsEmpty
+            embed = Embed(
+                timestamp   = datetime.now(),
+                color       = 0x7c2c4c,
+                title       = "**Bookings**",
+                description = "The server could not be started.\nPlease try booking again."
+            )
+            embed.set_footer(text=f"Apologies ({region.upper()})")
+            await msg.edit(content=f"<@{interaction.user.id}>", embed=embed)
+            break
+        elif booker[bookingid].getStatus() == "started": # webhook went through
             break
         elif booker[bookingid].getStatus() == "starting" and timeout:
             # We should perform one last fetch in case there were issues delivering the webhook
@@ -322,7 +336,7 @@ async def book(interaction: discord.Interaction, region: str):
         # Wait 10 seconds before checking
         await asyncio.sleep(10)
         
-        if (datetime.now() - start_time).total_seconds() > 600: # 10 minutes is more than sufficient
+        if discord.utils.utcnow() - interaction.created_at > BOOKING_LIMIT:
             timeout = True
 
 #
@@ -510,7 +524,9 @@ async def sendServerDetails(userid: int, msg: WebhookMessage, details: dict):
 #   FUNCTION: Notify the user that the server was empty and unbooked
 #
 async def ServerIsEmpty(userid: int, bookingid: int):
+    neverStarted = False
     if bookingid in booker: # process the data first, prevent duplicated embed
+        neverStarted = booker[bookingid].getStatus() == "starting"
         del booker[bookingid] # garbage collect
         global BookingAmount
         BookingAmount -= 1
@@ -524,6 +540,11 @@ async def ServerIsEmpty(userid: int, bookingid: int):
                 description = "The server has been closed due to inactivity.\nThank you for using our service."
             )
     embed.set_footer(text="Have a nice day")
+
+    if neverStarted:
+        embed.title = "**Bookings**"
+        embed.description = "Your server could not be started and has been closed.\nPlease try booking again."
+        embed.set_footer(text="Apologies")
     await channel.send(content=f"<@{userid}>", embed=embed)
 
 
