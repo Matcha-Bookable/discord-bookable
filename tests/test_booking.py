@@ -19,6 +19,10 @@ def text(call):
     return call.kwargs["embed"].description
 
 
+class Boom(Exception):
+    """Raised by the test's msg.edit at the end of the waiting time."""
+
+
 class Starting(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         main.booker.clear()
@@ -54,7 +58,8 @@ class Starting(unittest.IsolatedAsyncioTestCase):
             await main.book.callback(self.interaction, "sgp")
 
     async def test_gives_up_while_discord_still_accepts_edits(self):
-        await self.book()
+        with self.assertLogs("discord_bookable", "WARNING"):
+            await self.book()
         waited = self.now - self.interaction.created_at
         self.assertGreater(waited, timedelta(minutes=13))
         # Checking once more can take 40 seconds, and edits stop at 15 minutes.
@@ -84,6 +89,46 @@ class Starting(unittest.IsolatedAsyncioTestCase):
         with patch.object(main.client, "fetch_channel", AsyncMock(return_value=self.channel)):
             await main.ServerIsEmpty(5, BOOKING)
         self.assertIn("inactivity", text(self.channel.send.call_args))
+
+    async def test_started_then_removed_leaves_reply_alone(self):
+        def start_then_end():
+            main.booker[BOOKING].setStatus("started")
+            return main.ServerIsEmpty(5, BOOKING)
+
+        self.on_sleep = start_then_end
+        await self.book()
+        self.assertFalse(any("could not be started" in text(c) for c in self.msg.edit.call_args_list))
+        self.api.StopMatchaBooking.assert_not_awaited()
+        self.assertEqual((main.booker, main.BookingAmount), ({}, 0))
+
+    async def test_removed_during_last_check_counts_once(self):
+        async def check(_bookingid):
+            await main.ServerIsEmpty(5, BOOKING)
+            return None
+
+        self.api.manualDetailsCheck = AsyncMock(side_effect=check)
+        await self.book()
+        self.assertIn("could not be started", text(self.msg.edit.call_args))
+        self.api.StopMatchaBooking.assert_not_awaited()
+        self.assertEqual((main.booker, main.BookingAmount), ({}, 0))
+
+    async def test_failed_edit_at_the_end_still_stops_the_server(self):
+        def edit(*_, **kwargs):
+            if "timed out" in kwargs["embed"].description:
+                raise Boom()
+
+        self.msg.edit.side_effect = edit
+        with self.assertLogs("discord_bookable", "WARNING"), self.assertRaises(Boom):
+            await self.book()
+        self.api.StopMatchaBooking.assert_awaited_once_with(BOOKING)
+        self.assertEqual((main.booker, main.BookingAmount), ({}, 0))
+
+    async def test_ended_booking_without_address_counts_once(self):
+        self.api.manualDetailsCheck = AsyncMock(return_value={"status": "ended"})
+        with self.assertLogs("discord_bookable", "WARNING"):
+            await self.book()
+        self.assertIn("timed out", text(self.msg.edit.call_args))
+        self.assertEqual((main.booker, main.BookingAmount), ({}, 0))
 
 
 if __name__ == "__main__":

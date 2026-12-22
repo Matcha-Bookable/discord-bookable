@@ -293,27 +293,38 @@ async def book(interaction: discord.Interaction, region: str):
 
     # timeout for webhook
     timeout = False
+    booked = booker[bookingid] # keep the object: /unbook or a closing server can remove it while we wait
     while True:
-        if bookingid not in booker: # the server gave up, see ServerIsEmpty
-            embed = Embed(
-                timestamp   = datetime.now(),
-                color       = 0x7c2c4c,
-                title       = "**Bookings**",
-                description = "The server could not be started.\nPlease try booking again."
-            )
-            embed.set_footer(text=f"Apologies ({region.upper()})")
-            await msg.edit(content=f"<@{interaction.user.id}>", embed=embed)
+        if bookingid not in booker: # removed while we waited, see ServerIsEmpty and /unbook
+            if booked.getStatus() == "starting": # it never started, so tell the player
+                embed = Embed(
+                    timestamp   = datetime.now(),
+                    color       = 0x7c2c4c,
+                    title       = "**Bookings**",
+                    description = "The server could not be started.\nPlease try booking again."
+                )
+                embed.set_footer(text=f"Apologies ({region.upper()})")
+                await msg.edit(content=f"<@{interaction.user.id}>", embed=embed)
             break
-        elif booker[bookingid].getStatus() == "started": # webhook went through
+        elif booked.getStatus() == "started": # webhook went through
             break
-        elif booker[bookingid].getStatus() == "starting" and timeout:
+        elif booked.getStatus() == "starting" and timeout:
             # We should perform one last fetch in case there were issues delivering the webhook
             details = await api.manualDetailsCheck(bookingid)
-            if details:
-                await sendServerDetails(user.id, booker[bookingid].getMessageObject(), details)
+            if bookingid not in booker: # removed during the check, the top of the loop handles it
+                continue
+            if details and details.get("address"):
+                await sendServerDetails(user.id, booked.getMessageObject(), details)
                 break
             else:
                 logger.warning("BookingID: %s's webhook and manual check were not successful...", bookingid)
+
+                # Count the booking as gone first, then stop the server, then tell the player,
+                # so a failed edit cannot leave the server running or the count wrong
+                del booker[bookingid]
+                BookingAmount -= 1
+                await api.StopMatchaBooking(bookingid)
+
                 embed = Embed(
                     timestamp   = datetime.now(),
                     color       = 0x7c2c4c,
@@ -322,12 +333,6 @@ async def book(interaction: discord.Interaction, region: str):
                 )
                 embed.set_footer(text=f"Apologies ({region.upper()})")
                 await msg.edit(content=f"<@{interaction.user.id}>", embed=embed)
-
-                # Since the webhook never came through, we will need to send the unbook request
-                await api.StopMatchaBooking(bookingid)
-
-                BookingAmount -= 1
-                del booker[bookingid]
                 break
 
         elif timeout: # future proof heh
