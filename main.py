@@ -311,7 +311,8 @@ async def book(interaction: discord.Interaction, region: str):
         elif booked.getStatus() == "starting" and timeout:
             # We should perform one last fetch in case there were issues delivering the webhook
             details = await api.manualDetailsCheck(bookingid)
-            if bookingid not in booker: # removed during the check, the top of the loop handles it
+            if bookingid not in booker or booked.getStatus() != "starting":
+                # removed or started during the check: the top of the loop handles both
                 continue
             if details and details.get("address"):
                 await sendServerDetails(user.id, booked.getMessageObject(), details)

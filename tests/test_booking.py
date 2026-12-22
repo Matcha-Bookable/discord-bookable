@@ -131,5 +131,26 @@ class Starting(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((main.booker, main.BookingAmount), ({}, 0))
 
 
+    async def _started_during_last_check(self, answer):
+        async def check(_bookingid):
+            main.booker[BOOKING].setStatus("started")
+            return answer
+
+        self.api.manualDetailsCheck = AsyncMock(side_effect=check)
+        with patch.object(main, "sendServerDetails", AsyncMock()) as send:
+            await self.book()
+        send.assert_not_awaited()
+        self.api.StopMatchaBooking.assert_not_awaited()
+        self.assertFalse(any("timed out" in text(c) for c in self.msg.edit.call_args_list))
+        self.assertEqual(main.BookingAmount, 1)
+        self.assertIn(BOOKING, main.booker)
+
+    async def test_started_during_last_check_no_answer(self):
+        await self._started_during_last_check(None)
+
+    async def test_started_during_last_check_with_details(self):
+        await self._started_during_last_check({"status": "started", "address": "192.0.2.1", "port": 27015})
+
+
 if __name__ == "__main__":
     unittest.main()
