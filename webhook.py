@@ -84,8 +84,10 @@ class WebhookServer(commands.Cog):
             logger.warning("Received webhook for unknown/duplicated booking ID: %s", bookingid)
             return
 
+        booked = self.booker[bookingid] # keep the object: the booking can end while we send
+
         # requires the received json to be started and status for the booker is starting
-        if data.get("status") == "started" and self.booker[bookingid].getStatus() == "starting":
+        if data.get("status") == "started" and booked.getStatus() == "starting":
             serverDetails = data.get("details", {})
             details = {
                 "address": serverDetails.get("address"),
@@ -95,19 +97,17 @@ class WebhookServer(commands.Cog):
                 "sdr_port": serverDetails.get("sdr_port"),
                 "sv_password": serverDetails.get("sv_password"),
                 "instance": data.get("instance"),
-                "region": self.booker[bookingid].getRegion(),
+                "region": booked.getRegion(),
                 "bookingid": bookingid
             }
 
-            await self.sendServerDetails(
-                self.booker[bookingid].getDiscordID(),
-                self.booker[bookingid].getMessageObject(),
+            await booked.deliver(self.booker, self.sendServerDetails(
+                booked.getDiscordID(),
+                booked.getMessageObject(),
                 details
-            )
+            ))
 
-            logger.info("Booking %s started for user %s", bookingid, self.booker[bookingid].getDiscordID())
-
-            self.booker[bookingid].setStatus("started")
+            logger.info("Booking %s started for user %s", bookingid, booked.getDiscordID())
 
         # If received duplicated webhook, ignore
         elif data.get("status") == "started":

@@ -1,4 +1,5 @@
 """How a booking that is still starting can end. Run: python -m unittest discover tests"""
+import asyncio
 import os
 import sys
 import unittest
@@ -24,7 +25,7 @@ class Boom(Exception):
     """Raised by the test's msg.edit at the end of the waiting time."""
 
 
-class Starting(unittest.IsolatedAsyncioTestCase):
+class Base(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         main.booker.clear()
         main.BookingAmount = 0
@@ -58,6 +59,8 @@ class Starting(unittest.IsolatedAsyncioTestCase):
                 patch.object(main.client, "fetch_channel", AsyncMock(return_value=self.channel)):
             await main.book.callback(self.interaction, "sgp")
 
+
+class Starting(Base):
     async def test_gives_up_while_discord_still_accepts_edits(self):
         with self.assertLogs("discord_bookable", "WARNING"):
             await self.book()
@@ -211,6 +214,162 @@ class Starting(unittest.IsolatedAsyncioTestCase):
 
     async def test_started_during_last_check_with_details(self):
         await self._started_during_last_check({"status": "started", "address": "192.0.2.1", "port": 27015})
+
+
+SERVER = {
+    "address": "192.0.2.1", "port": 27015, "stv_port": 27020, "sdr_ipv4": "169.254.1.2", "sdr_port": 40000,
+    "sv_password": "join", "instance": "sgp-x", "region": "sgp", "bookingid": BOOKING}
+STARTED = {"bookingID": BOOKING, "status": "started", "instance": "sgp-x", "details": SERVER}
+
+
+class Delivery(Base):
+    """The message with the server details has to reach the player once."""
+
+    def setUp(self):
+        super().setUp()
+        self.player = SimpleNamespace(send=AsyncMock())
+        for patched in (patch.object(main.client, "get_user", lambda _: self.player),
+                        patch.dict(main.g_regions, sgp={"fullname": "Singapore"})):
+            patched.start()
+            self.addCleanup(patched.stop)
+        self.cog = webhook.WebhookServer(None)
+        self.cog.set_globals(main.booker, main.sendServerDetails, main.ServerIsEmpty)
+
+    def starting(self):
+        main.booker[BOOKING] = main.booking(5, BOOKING, "sgp", self.msg)
+        main.BookingAmount = 1
+        return main.booker[BOOKING]
+
+    async def slowly(self, *_, **__):
+        """Plays Discord: the first message takes until the test sets self.fate."""
+        self.player.send.side_effect = None
+        await self.fate
+
+    async def begin(self):
+        """A webhook whose message is still being sent."""
+        self.fate = asyncio.get_running_loop().create_future()
+        self.player.send.side_effect = self.slowly
+        sending = asyncio.create_task(self.cog.checkout_bookable(STARTED))
+        await asyncio.wait([sending], timeout=0.01)
+        self.player.send.assert_awaited_once()
+        return sending
+
+    async def test_webhooks_at_the_same_time_send_one_message(self):
+        booked = self.starting()
+        sending = await self.begin()
+        await self.cog.checkout_bookable(STARTED)
+        self.fate.set_result(None)
+        await sending
+        self.player.send.assert_awaited_once()
+        self.assertEqual(booked.getStatus(), "started")
+
+    async def test_failed_message_is_sent_by_a_repeat(self):
+        booked = self.starting()
+        self.player.send.side_effect = [Boom(), None]
+        with self.assertRaises(Boom): # v1 gets an error and repeats
+            await self.cog.checkout_bookable(STARTED)
+        self.assertEqual(booked.getStatus(), "starting")
+        await self.cog.checkout_bookable(STARTED)
+        await self.cog.checkout_bookable(STARTED)
+        self.assertEqual(self.player.send.await_count, 2)
+        self.assertEqual(booked.getStatus(), "started")
+
+    async def test_message_that_is_cancelled_is_sent_by_a_repeat(self):
+        booked = self.starting()
+        sending = await self.begin()
+        sending.cancel() # aiohttp can do that when v1 no longer waits for the answer
+        await asyncio.wait([sending])
+        self.assertEqual(booked.getStatus(), "starting")
+        await self.cog.checkout_bookable(STARTED)
+        self.assertEqual(self.player.send.await_count, 2)
+        self.assertEqual(booked.getStatus(), "started")
+
+    async def test_reply_that_cannot_be_edited_sends_no_second_message(self):
+        booked = self.starting()
+        self.msg.edit.side_effect = Boom()
+        with self.assertLogs("discord_bookable", "ERROR"):
+            await self.cog.checkout_bookable(STARTED)
+        await self.cog.checkout_bookable(STARTED)
+        self.player.send.assert_awaited_once()
+        self.assertEqual(booked.getStatus(), "started")
+
+    async def test_manual_delivery_counts_as_started(self):
+        self.api.manualDetailsCheck = AsyncMock(return_value=SERVER)
+        await self.book()
+        self.api.StopMatchaBooking.assert_not_awaited()
+        await self.cog.checkout_bookable(STARTED)
+        self.player.send.assert_awaited_once()
+        with patch.object(main.client, "fetch_channel", AsyncMock(return_value=self.channel)):
+            await self.cog.checkout_bookable({"bookingID": BOOKING, "status": "stopping", "reason": "crashed"})
+        self.assertIn("crashed", text(self.channel.send.call_args))
+
+    async def test_webhook_during_the_manual_delivery(self):
+        async def send(**_):
+            self.player.send.side_effect = None
+            await self.cog.checkout_bookable(STARTED)
+
+        self.player.send.side_effect = send
+        self.api.manualDetailsCheck = AsyncMock(return_value=SERVER)
+        await self.book()
+        self.player.send.assert_awaited_once()
+
+    async def test_book_goes_on_when_the_message_fails_late(self):
+        waits = []
+
+        async def on_sleep():
+            waits.append(True)
+            if len(waits) == 1:
+                self.sending = await self.begin()
+            elif len(waits) == 4:
+                self.fate.set_exception(Boom())
+                with self.assertRaises(Boom):
+                    await self.sending
+
+        self.on_sleep = on_sleep
+        self.api.manualDetailsCheck = AsyncMock(return_value=SERVER)
+        await self.book()
+        self.assertEqual(self.player.send.await_count, 2)
+        self.assertEqual(main.booker[BOOKING].getStatus(), "started")
+        self.api.StopMatchaBooking.assert_not_awaited()
+
+    async def test_book_waits_for_a_message_that_is_still_sent_at_the_end(self):
+        async def on_sleep():
+            if self.now - self.interaction.created_at > timedelta(minutes=14):
+                if not self.fate.done():
+                    self.fate.set_result(None)
+                    await self.sending
+            elif self.now - self.interaction.created_at > timedelta(minutes=13) and not self.sending:
+                self.sending = await self.begin()
+
+        self.sending = None
+        self.on_sleep = on_sleep
+        await self.book()
+        self.player.send.assert_awaited_once()
+        self.api.manualDetailsCheck.assert_not_awaited()
+        self.assertIn("sent to you", text(self.msg.edit.call_args))
+
+    async def test_server_that_ends_while_the_message_is_sent(self):
+        async def on_sleep():
+            sending = await self.begin()
+            await self.cog.checkout_bookable({"bookingID": BOOKING, "status": "stopping", "reason": "crashed"})
+            self.fate.set_exception(Boom())
+            with self.assertRaises(Boom):
+                await sending
+
+        self.on_sleep = on_sleep
+        await self.book()
+        self.assertIn("crashed", text(self.channel.send.call_args))
+        self.assertFalse(any("could not be started" in text(c) for c in self.msg.edit.call_args_list))
+        self.assertEqual((main.booker, main.BookingAmount), ({}, 0))
+
+    async def test_unbook_while_the_message_is_sent(self):
+        booked = self.starting()
+        sending = await self.begin()
+        booked.setStatus("unbooking")
+        self.fate.set_exception(Boom())
+        with self.assertRaises(Boom):
+            await sending
+        self.assertEqual(booked.getStatus(), "unbooking")
 
 
 if __name__ == "__main__":

@@ -306,6 +306,8 @@ async def book(interaction: discord.Interaction, region: str):
                 embed.set_footer(text=f"Apologies ({region.upper()})")
                 await msg.edit(content=f"<@{interaction.user.id}>", embed=embed)
             break
+        elif booked.isSending(): # "started" already, but if sending fails it is up to us again
+            pass
         elif booked.getStatus() == "started": # webhook went through
             break
         elif booked.getStatus() == "starting" and timeout:
@@ -315,7 +317,7 @@ async def book(interaction: discord.Interaction, region: str):
                 # removed or started during the check: the top of the loop handles both
                 continue
             if details and details.get("address"):
-                await sendServerDetails(user.id, booked.getMessageObject(), details)
+                await booked.deliver(booker, sendServerDetails(user.id, booked.getMessageObject(), details))
                 break
             else:
                 logger.warning("BookingID: %s's webhook and manual check were not successful...", bookingid)
@@ -529,7 +531,11 @@ async def sendServerDetails(userid: int, msg: WebhookMessage, details: dict):
                 description = "Server details have been sent to you via private message."
             )
     embed.set_footer(text=f"{g_regions[details["region"]]["fullname"]} ({details["region"].upper()})")
-    await msg.edit(content=f"<@{userid}>", embed=embed)
+    try:
+        await msg.edit(content=f"<@{userid}>", embed=embed)
+    except Exception:
+        # The player has the details, so this must not count as failed and send them again
+        logger.exception("BookingID: %s could not edit the reply after sending the details", details["bookingid"])
 
 #
 #   FUNCTION: Notify the user that the server has ended and is unbooked
