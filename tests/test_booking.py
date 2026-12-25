@@ -254,14 +254,84 @@ class Delivery(Base):
         self.player.send.assert_awaited_once()
         return sending
 
+    async def repeat(self):
+        """v1 repeats twice when it waits too long. An answer now would make it stop."""
+        repeats = [asyncio.create_task(self.cog.checkout_bookable(STARTED)) for _ in range(2)]
+        done, _ = await asyncio.wait(repeats, timeout=0.01)
+        self.assertFalse(done, "answered before the first message was out")
+        return asyncio.wait_for(asyncio.gather(*repeats, return_exceptions=True), 1)
+
     async def test_webhooks_at_the_same_time_send_one_message(self):
         booked = self.starting()
         sending = await self.begin()
-        await self.cog.checkout_bookable(STARTED)
+        repeats = await self.repeat()
         self.fate.set_result(None)
         await sending
+        self.assertEqual(await repeats, [None, None])
         self.player.send.assert_awaited_once()
         self.assertEqual(booked.getStatus(), "started")
+
+    async def test_repeats_deliver_once_when_the_first_message_fails_late(self):
+        booked = self.starting()
+        sending = await self.begin()
+        repeats = await self.repeat()
+        self.fate.set_exception(Boom())
+        with self.assertRaises(Boom):
+            await sending
+        self.assertEqual(await repeats, [None, None])
+        self.assertEqual(self.player.send.await_count, 2)
+        self.assertEqual(booked.getStatus(), "started")
+
+    async def test_last_repeat_delivers_when_two_messages_fail_late(self):
+        booked = self.starting()
+        sending = await self.begin()
+        repeats = await self.repeat()
+        first, self.fate = self.fate, asyncio.get_running_loop().create_future()
+        self.player.send.side_effect = self.slowly
+        first.set_exception(Boom())
+        with self.assertRaises(Boom):
+            await sending
+        await asyncio.sleep(0.01)
+        self.assertEqual(self.player.send.await_count, 2)
+        self.fate.set_exception(Boom())
+        failed, delivered = await repeats
+        self.assertIsInstance(failed, Boom)
+        self.assertIsNone(delivered)
+        self.assertEqual(self.player.send.await_count, 3)
+        self.assertEqual(booked.getStatus(), "started")
+
+    async def test_booking_that_ends_while_a_repeat_waits(self):
+        for late in (None, Boom()):
+            with self.subTest(late=late):
+                self.starting()
+                self.player.send.reset_mock()
+                sending = await self.begin()
+                repeats = await self.repeat()
+                with patch.object(main.client, "fetch_channel", AsyncMock(return_value=self.channel)):
+                    await asyncio.wait_for(self.cog.checkout_bookable({"bookingID": BOOKING, "status": "stopping"}), 1)
+                self.fate.set_exception(late) if late else self.fate.set_result(None)
+                await asyncio.wait([sending])
+                self.assertEqual(sending.exception(), late)
+                self.assertEqual(await repeats, [None, None])
+                self.player.send.assert_awaited_once()
+
+    async def test_booking_that_ends_right_after_the_first_message_failed(self):
+        async def fail(**_):
+            self.player.send.side_effect = None
+            await self.fate
+            # The first thing that happens after this task: before a repeat goes on
+            asyncio.get_running_loop().call_soon(main.booker.clear)
+            raise Boom()
+
+        self.starting()
+        with patch.object(self, "slowly", fail):
+            sending = await self.begin()
+        repeats = await self.repeat()
+        self.fate.set_result(None)
+        with self.assertRaises(Boom):
+            await sending
+        self.assertEqual(await repeats, [None, None])
+        self.player.send.assert_awaited_once()
 
     async def test_failed_message_is_sent_by_a_repeat(self):
         booked = self.starting()
@@ -306,11 +376,13 @@ class Delivery(Base):
     async def test_webhook_during_the_manual_delivery(self):
         async def send(**_):
             self.player.send.side_effect = None
-            await self.cog.checkout_bookable(STARTED)
+            self.webhook = asyncio.create_task(self.cog.checkout_bookable(STARTED))
+            await asyncio.wait([self.webhook], timeout=0.01)
 
         self.player.send.side_effect = send
         self.api.manualDetailsCheck = AsyncMock(return_value=SERVER)
         await self.book()
+        await asyncio.wait_for(self.webhook, 1)
         self.player.send.assert_awaited_once()
 
     async def test_book_goes_on_when_the_message_fails_late(self):
