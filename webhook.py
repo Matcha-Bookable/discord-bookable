@@ -116,7 +116,7 @@ class WebhookServer(commands.Cog):
         else:
             # Check if booking still exists before processing server empty notification
             if bookingid in self.booker:
-                await self.ServerIsEmpty(self.booker[bookingid].getDiscordID(), bookingid)
+                await self.ServerIsEmpty(self.booker[bookingid].getDiscordID(), bookingid, data.get("reason"))
             else:
                 logger.warning("Received server empty webhook for unknown/expired booking ID: %s", bookingid)
 

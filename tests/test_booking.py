@@ -11,6 +11,7 @@ os.environ.update(GUILD="1", CHANNEL_ID="2", MAX_BOOKABLE="5", WEBHOOK_PORT="300
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import main  # noqa: E402
+import webhook  # noqa: E402
 
 BOOKING = 77
 
@@ -89,6 +90,45 @@ class Starting(unittest.IsolatedAsyncioTestCase):
         with patch.object(main.client, "fetch_channel", AsyncMock(return_value=self.channel)):
             await main.ServerIsEmpty(5, BOOKING)
         self.assertIn("inactivity", text(self.channel.send.call_args))
+
+    async def ended(self, reason, status="started"):
+        main.booker[BOOKING] = main.booking(5, BOOKING, "sgp", self.msg)
+        main.booker[BOOKING].setStatus(status)
+        main.BookingAmount = 1
+        with patch.object(main.client, "fetch_channel", AsyncMock(return_value=self.channel)):
+            await main.ServerIsEmpty(5, BOOKING, reason)
+        self.assertEqual((main.booker, main.BookingAmount), ({}, 0))
+        embed = self.channel.send.call_args.kwargs["embed"]
+        return embed.title, embed.description, embed.footer.text
+
+    async def test_crashed_server_says_so(self):
+        self.assertEqual(await self.ended("crashed"), (
+            "**Crashed**", "Your server crashed and has been closed.\nPlease book again.", "Apologies"))
+
+    async def test_crash_before_ready_is_not_started(self):
+        # The last one: the agent knows better than the "started" the bot saw.
+        for reason, status in (("crashed", "starting"), ("not_started", "starting"), ("not_started", "started")):
+            with self.subTest(reason=reason, status=status):
+                self.assertEqual(await self.ended(reason, status), (
+                    "**Bookings**",
+                    "Your server could not be started and has been closed.\nPlease try booking again.",
+                    "Apologies"))
+
+    async def test_unknown_or_missing_reason_keeps_the_empty_message(self):
+        for reason in (None, "empty", "other"):
+            with self.subTest(reason=reason):
+                self.assertEqual(await self.ended(reason), (
+                    "**Empty**",
+                    "The server has been closed due to inactivity.\nThank you for using our service.",
+                    "Have a nice day"))
+
+    async def test_webhook_passes_the_reason_on(self):
+        main.booker[BOOKING] = main.booking(5, BOOKING, "sgp", self.msg)
+        cog = webhook.WebhookServer(None)
+        server_is_empty = AsyncMock()
+        cog.set_globals(main.booker, AsyncMock(), server_is_empty)
+        await cog.checkout_bookable({"bookingID": BOOKING, "status": "stopping", "reason": "crashed"})
+        server_is_empty.assert_awaited_once_with(5, BOOKING, "crashed")
 
     async def test_started_then_removed_leaves_reply_alone(self):
         def start_then_end():

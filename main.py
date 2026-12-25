@@ -532,9 +532,9 @@ async def sendServerDetails(userid: int, msg: WebhookMessage, details: dict):
     await msg.edit(content=f"<@{userid}>", embed=embed)
 
 #
-#   FUNCTION: Notify the user that the server was empty and unbooked
+#   FUNCTION: Notify the user that the server has ended and is unbooked
 #
-async def ServerIsEmpty(userid: int, bookingid: int):
+async def ServerIsEmpty(userid: int, bookingid: int, reason: str | None = None):
     neverStarted = False
     if bookingid in booker: # process the data first, prevent duplicated embed
         neverStarted = booker[bookingid].getStatus() == "starting"
@@ -552,7 +552,13 @@ async def ServerIsEmpty(userid: int, bookingid: int):
             )
     embed.set_footer(text="Have a nice day")
 
-    if neverStarted:
+    if reason == "crashed":
+        embed.title = "**Crashed**"
+        embed.description = "Your server crashed and has been closed.\nPlease book again."
+        embed.set_footer(text="Apologies")
+
+    # after "crashed": a server that crashed before it was ready never started
+    if neverStarted or reason == "not_started":
         embed.title = "**Bookings**"
         embed.description = "Your server could not be started and has been closed.\nPlease try booking again."
         embed.set_footer(text="Apologies")
