@@ -84,8 +84,17 @@ class WebhookServer(commands.Cog):
             logger.warning("Received webhook for unknown/duplicated booking ID: %s", bookingid)
             return
 
+        booked = self.booker[bookingid] # keep the object: the booking can end while we wait or send
+
+        # The API repeats this webhook after 30 seconds, and stops when it gets an answer. So a repeat
+        # waits for the message that is being sent: if that one fails, the repeat has to deliver it
+        if data.get("status") == "started":
+            await booked.waitWhileSending()
+            if self.booker.get(bookingid) is not booked:
+                return
+
         # requires the received json to be started and status for the booker is starting
-        if data.get("status") == "started" and self.booker[bookingid].getStatus() == "starting":
+        if data.get("status") == "started" and booked.getStatus() == "starting":
             serverDetails = data.get("details", {})
             details = {
                 "address": serverDetails.get("address"),
@@ -95,19 +104,17 @@ class WebhookServer(commands.Cog):
                 "sdr_port": serverDetails.get("sdr_port"),
                 "sv_password": serverDetails.get("sv_password"),
                 "instance": data.get("instance"),
-                "region": self.booker[bookingid].getRegion(),
+                "region": booked.getRegion(),
                 "bookingid": bookingid
             }
 
-            await self.sendServerDetails(
-                self.booker[bookingid].getDiscordID(),
-                self.booker[bookingid].getMessageObject(),
+            await booked.deliver(self.booker, self.sendServerDetails(
+                booked.getDiscordID(),
+                booked.getMessageObject(),
                 details
-            )
+            ))
 
-            logger.info("Booking %s started for user %s", bookingid, self.booker[bookingid].getDiscordID())
-
-            self.booker[bookingid].setStatus("started")
+            logger.info("Booking %s started for user %s", bookingid, booked.getDiscordID())
 
         # If received duplicated webhook, ignore
         elif data.get("status") == "started":
@@ -116,7 +123,7 @@ class WebhookServer(commands.Cog):
         else:
             # Check if booking still exists before processing server empty notification
             if bookingid in self.booker:
-                await self.ServerIsEmpty(self.booker[bookingid].getDiscordID(), bookingid)
+                await self.ServerIsEmpty(self.booker[bookingid].getDiscordID(), bookingid, data.get("reason"))
             else:
                 logger.warning("Received server empty webhook for unknown/expired booking ID: %s", bookingid)
 

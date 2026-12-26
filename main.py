@@ -3,7 +3,7 @@ from discord.ext import commands
 from discord import app_commands, WebhookMessage
 from discord import Embed
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 import os
 import asyncio
@@ -24,6 +24,11 @@ PROVIDER_NAME = os.getenv("PROVIDER_NAME")
 GUILD = discord.Object(int(os.getenv("GUILD")))
 CHANNEL = int(os.getenv("CHANNEL_ID"))
 MAX_BOOKABLE = int(os.getenv("MAX_BOOKABLE"))
+
+# A server that has to update TF2 first can need more than ten minutes. Discord
+# accepts edits to the reply for 15 minutes, counted from the command, and the
+# last check below can take 40 seconds.
+BOOKING_LIMIT = timedelta(minutes=13, seconds=30)
 
 # Global variables
 g_regions = {}
@@ -288,18 +293,40 @@ async def book(interaction: discord.Interaction, region: str):
 
     # timeout for webhook
     timeout = False
-    start_time = datetime.now()
+    booked = booker[bookingid] # keep the object: /unbook or a closing server can remove it while we wait
     while True:
-        if booker[bookingid].getStatus() == "started": # webhook went through
+        if bookingid not in booker: # removed while we waited, see ServerIsEmpty and /unbook
+            if booked.getStatus() == "starting": # it never started, so tell the player
+                embed = Embed(
+                    timestamp   = datetime.now(),
+                    color       = 0x7c2c4c,
+                    title       = "**Bookings**",
+                    description = "The server could not be started.\nPlease try booking again."
+                )
+                embed.set_footer(text=f"Apologies ({region.upper()})")
+                await msg.edit(content=f"<@{interaction.user.id}>", embed=embed)
             break
-        elif booker[bookingid].getStatus() == "starting" and timeout:
+        elif booked.isSending(): # "started" already, but if sending fails it is up to us again
+            pass
+        elif booked.getStatus() == "started": # webhook went through
+            break
+        elif booked.getStatus() == "starting" and timeout:
             # We should perform one last fetch in case there were issues delivering the webhook
             details = await api.manualDetailsCheck(bookingid)
-            if details:
-                await sendServerDetails(user.id, booker[bookingid].getMessageObject(), details)
+            if bookingid not in booker or booked.getStatus() != "starting":
+                # removed or started during the check: the top of the loop handles both
+                continue
+            if details and details.get("address"):
+                await booked.deliver(booker, sendServerDetails(user.id, booked.getMessageObject(), details))
                 break
             else:
                 logger.warning("BookingID: %s's webhook and manual check were not successful...", bookingid)
+
+                # Count the booking as gone first, then tell the player (stopping the server can take
+                # minutes, and Discord only accepts the edit for 15 minutes), then stop the server
+                del booker[bookingid]
+                BookingAmount -= 1
+
                 embed = Embed(
                     timestamp   = datetime.now(),
                     color       = 0x7c2c4c,
@@ -307,13 +334,13 @@ async def book(interaction: discord.Interaction, region: str):
                     description = "The request has timed out.\nPlease try booking again later."
                 )
                 embed.set_footer(text=f"Apologies ({region.upper()})")
-                await msg.edit(content=f"<@{interaction.user.id}>", embed=embed)
+                try:
+                    await msg.edit(content=f"<@{interaction.user.id}>", embed=embed)
+                except Exception:
+                    logger.exception("BookingID: %s could not edit the reply after the timeout", bookingid)
 
-                # Since the webhook never came through, we will need to send the unbook request
+                # Stop the server in every case, even when the edit failed
                 await api.StopMatchaBooking(bookingid)
-
-                BookingAmount -= 1
-                del booker[bookingid]
                 break
 
         elif timeout: # future proof heh
@@ -322,7 +349,7 @@ async def book(interaction: discord.Interaction, region: str):
         # Wait 10 seconds before checking
         await asyncio.sleep(10)
         
-        if (datetime.now() - start_time).total_seconds() > 600: # 10 minutes is more than sufficient
+        if discord.utils.utcnow() - interaction.created_at > BOOKING_LIMIT:
             timeout = True
 
 #
@@ -504,13 +531,19 @@ async def sendServerDetails(userid: int, msg: WebhookMessage, details: dict):
                 description = "Server details have been sent to you via private message."
             )
     embed.set_footer(text=f"{g_regions[details["region"]]["fullname"]} ({details["region"].upper()})")
-    await msg.edit(content=f"<@{userid}>", embed=embed)
+    try:
+        await msg.edit(content=f"<@{userid}>", embed=embed)
+    except Exception:
+        # The player has the details, so this must not count as failed and send them again
+        logger.exception("BookingID: %s could not edit the reply after sending the details", details["bookingid"])
 
 #
-#   FUNCTION: Notify the user that the server was empty and unbooked
+#   FUNCTION: Notify the user that the server has ended and is unbooked
 #
-async def ServerIsEmpty(userid: int, bookingid: int):
+async def ServerIsEmpty(userid: int, bookingid: int, reason: str | None = None):
+    neverStarted = False
     if bookingid in booker: # process the data first, prevent duplicated embed
+        neverStarted = booker[bookingid].getStatus() == "starting"
         del booker[bookingid] # garbage collect
         global BookingAmount
         BookingAmount -= 1
@@ -524,6 +557,17 @@ async def ServerIsEmpty(userid: int, bookingid: int):
                 description = "The server has been closed due to inactivity.\nThank you for using our service."
             )
     embed.set_footer(text="Have a nice day")
+
+    if reason == "crashed":
+        embed.title = "**Crashed**"
+        embed.description = "Your server crashed and has been closed.\nPlease book again."
+        embed.set_footer(text="Apologies")
+
+    # after "crashed": a server that crashed before it was ready never started
+    if neverStarted or reason == "not_started":
+        embed.title = "**Bookings**"
+        embed.description = "Your server could not be started and has been closed.\nPlease try booking again."
+        embed.set_footer(text="Apologies")
     await channel.send(content=f"<@{userid}>", embed=embed)
 
 
